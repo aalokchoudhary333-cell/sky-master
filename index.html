@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Sky Master</title>
+<style>
+  body { text-align:center; font-family:sans-serif; margin:0; padding:0; background:#87ceeb; }
+  #uiRow { display:flex; gap:12px; align-items:center; justify-content:center; margin:12px 0; flex-wrap:wrap; }
+  canvas { display:block; margin:auto; background:linear-gradient(#a3d5ff,#86ceed); border:2px solid #000; touch-action:none; }
+  button { padding:10px 14px; font-size:16px; border-radius:8px; border:none; background:#ff6600; color:#fff; cursor:pointer; font-weight:700; }
+  #shopBtn { background:#0b74de; }
+  #tryAgainBtn { display:none; background:#2ecc71; }
+  #resetBtn { background:#8e44ad; }
+  #startBtn { background:#ff6600; }
+  #shopMenu { display:none; position:fixed; left:50%; transform:translateX(-50%); top:10%; width:360px; max-width:96%; background:#fff; border:2px solid #000; padding:12px; border-radius:8px; z-index:40; box-shadow:0 6px 18px rgba(0,0,0,0.2); }
+  .shopItem { display:flex; justify-content:space-between; align-items:center; margin:8px 0; }
+  .shopItem > div { text-align:left; }              /* ensure left column text is left-aligned */
+  .shopItem small { display:block; margin-top:4px; color:#555; } /* description under title */
+  .shopItem button { margin-left:8px; padding:6px 10px; font-size:14px; }
+  #closeShop { background:#e74c3c; color:#fff; }
+  #coinDisplay, #scoreDisplay { font-weight:700; font-size:16px; margin-left:8px; }
+  #highestScoreText { font-weight:700; margin-top:6px; display:none; }
+  #overlay { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.4); z-index:39; }
+</style>
+</head>
+<body>
+  <h1>Sky Master</h1>
+  <div id="uiRow">
+    <button id="startBtn">Start Game</button>
+    <button id="shopBtn">Shop</button>
+    <button id="tryAgainBtn">Try Again</button>
+    <button id="resetBtn">Reset Game</button>
+    <div id="coinDisplay">Coins: 0</div>
+    <div id="scoreDisplay">Score: 0</div>
+  </div>
+  <div id="highestScoreText"></div>
+  <canvas id="gameCanvas"></canvas>
+  <div id="overlay"></div>
+
+  <div id="shopMenu" aria-hidden="true">
+    <h3 style="margin:0 0 8px 0;">Shop</h3>
+    <p style="margin:6px 0;">Your Coins: <strong id="shopCoin">0</strong></p>
+
+    <div class="shopItem">
+      <div><strong>Color Change</strong><br><small>Change player color randomly</small></div>
+      <div><button id="buyColor">Buy (20)</button></div>
+    </div>
+
+    <div class="shopItem">
+      <div><strong>Speed Boost</strong><br><small>Obstacles slower (easier)</small></div>
+      <div><button id="buySpeed">Buy (40)</button></div>
+    </div>
+
+    <!-- Double Jump placed in the middle and formatted exactly like other items -->
+    <div class="shopItem">
+      <div><strong>Double Jump</strong><br><small>One extra mid-air jump (consumed on match start)</small></div>
+      <div><button id="buyDouble">Buy (80)</button></div>
+    </div>
+
+    <div class="shopItem">
+      <div><strong>Shield</strong><br><small>Prevents one crash</small></div>
+      <div><button id="buyShield">Buy (120)</button></div>
+    </div>
+
+    <div style="text-align:center; margin-top:10px;">
+      <button id="closeShop">Close</button>
+    </div>
+  </div>
+
+<script>
+const jumpSound = new Audio('jump.mp3');
+const crashSound = new Audio('crash.mp3');
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const shopBtn = document.getElementById('shopBtn');
+const tryAgainBtn = document.getElementById('tryAgainBtn');
+const resetBtn = document.getElementById('resetBtn');
+const coinDisplay = document.getElementById('coinDisplay');
+const scoreDisplay = document.getElementById('scoreDisplay');
+const highestScoreText = document.getElementById('highestScoreText');
+
+const shopMenu = document.getElementById('shopMenu');
+const overlay = document.getElementById('overlay');
+const shopCoin = document.getElementById('shopCoin');
+const buyColor = document.getElementById('buyColor');
+const buySpeed = document.getElementById('buySpeed');
+const buyDouble = document.getElementById('buyDouble');
+const buyShield = document.getElementById('buyShield');
+const closeShop = document.getElementById('closeShop');
+
+let scaleFactor = 1;
+let groundY = 0;
+function resizeGame(){
+  canvas.width = Math.min(window.innerWidth * 0.95, 900);
+  canvas.height = Math.min(window.innerHeight * 0.72, 650);
+  scaleFactor = canvas.width / 800;
+  groundY = canvas.height - Math.round(28 * scaleFactor);
+}
+window.addEventListener('resize', resizeGame);
+resizeGame();
+
+function getStoredValue(key, fallback) {
+  const value = localStorage.getItem(key);
+  return value !== null ? JSON.parse(value) : fallback;
+}
+
+const storage = {
+  coins: getStoredValue('playerCoins', 0),
+  unlocked: getStoredValue('unlockedItems', { color:false, speed:false, shield:false, doubleUses:0 }),
+  highestScore: getStoredValue('highestScore', 0),
+  playerColor: getStoredValue('playerColor', 'red')
+};
+
+let player, obstacles, coins, magnets, frame, score = 0, gameRunning;
+const obstacleBaseSpeed = 6;
+let obstacleSpeedMultiplier = storage.unlocked.speed ? 0.75 : 1;
+
+// MAGNET CONFIG
+let obstacleCount = 0;
+let magnetActive = false;
+let magnetTimer = 0;
+const magnetDurationFrames = 10 * 60;
+const magnetRadius = 200;
+
+function saveStorage(){
+  localStorage.setItem('playerCoins', JSON.stringify(storage.coins));
+  localStorage.setItem('unlockedItems', JSON.stringify(storage.unlocked));
+  localStorage.setItem('highestScore', JSON.stringify(storage.highestScore));
+  localStorage.setItem('playerColor', JSON.stringify(storage.playerColor));
+}
+function updateUI(){
+  coinDisplay.textContent = `Coins: ${storage.coins}`;
+  shopCoin.textContent = storage.coins;
+  scoreDisplay.textContent = `Score: ${score || 0}`;
+  if (storage.highestScore > 0) {
+    highestScoreText.style.display = 'block';
+    highestScoreText.textContent = `HIGHEST SCORE: ${storage.highestScore}`;
+  } else {
+    highestScoreText.style.display = 'none';
+  }
+  buyColor.textContent = storage.unlocked.color ? 'Owned' : 'Buy (20)';
+  buyColor.disabled = !!storage.unlocked.color;
+
+  buySpeed.textContent = storage.unlocked.speed ? 'Owned' : 'Buy (40)';
+  buySpeed.disabled = !!storage.unlocked.speed;
+
+  buyDouble.textContent = storage.unlocked.doubleUses > 0 ? `Owned (${storage.unlocked.doubleUses})` : 'Buy (80)';
+  buyDouble.disabled = false;
+
+  buyShield.textContent = storage.unlocked.shield ? 'Owned' : 'Buy (120)';
+  buyShield.disabled = !!storage.unlocked.shield;
+}
+
+function getRandomColor(){
+  const letters = '0123456789ABCDEF';
+  let color = '#';
+  for(let i=0;i<6;i++) color += letters[Math.floor(Math.random()*16)];
+  return color;
+}
+
+function initGame(){
+  resizeGame();
+  frame = 0;
+  score = 0;
+  gameRunning = true;
+  obstacles = [];
+  coins = [];
+  magnets = [];
+  obstacleCount = 0;
+  magnetActive = false;
+  magnetTimer = 0;
+
+  let giveDoubleThisMatch = false;
+  if (storage.unlocked.doubleUses && storage.unlocked.doubleUses > 0) {
+    storage.unlocked.doubleUses = storage.unlocked.doubleUses - 1;
+    giveDoubleThisMatch = true;
+    saveStorage();
+  }
+
+  player = {
+    x: 120 * scaleFactor,
+    y: groundY - 76 * scaleFactor,
+    radius: 32 * scaleFactor,
+    color: storage.playerColor,
+    dy: 0,
+    gravity: 0.95 * scaleFactor,
+    jumpPower: -20 * scaleFactor,
+    grounded: false,
+    doubleAvailable: giveDoubleThisMatch,
+    secondJumpUsed: false,
+    shieldActive: !!storage.unlocked.shield
+  };
+  obstacleSpeedMultiplier = storage.unlocked.speed ? 0.75 : 1;
+  startBtn.style.display = 'none';
+  shopBtn.style.display = 'none';
+  tryAgainBtn.style.display = 'none';
+  updateUI();
+  requestAnimationFrame(gameLoop);
+}
+
+function spawnObstacle(){
+  const h = (Math.random() * 50 + 50) * scaleFactor;
+  const width = 56 * scaleFactor;
+  const obsX = canvas.width + 20;
+  obstacles.push({ x: obsX, y: groundY - h, width: width, height: h, color: 'yellow' });
+
+  const coinDiameter = 36 * scaleFactor;
+  const horizontalOffset = 110 * scaleFactor;
+  const coinX = obsX + width + horizontalOffset - coinDiameter/2;
+  const paddingAboveGround = 8 * scaleFactor;
+  const coinY = groundY - coinDiameter - paddingAboveGround;
+  coins.push({ x: coinX, y: coinY, size: coinDiameter, collected: false });
+
+  obstacleCount++;
+  if (obstacleCount % 20 === 0) {
+    const fixedRightOffset = 120 * scaleFactor;
+    const magX = canvas.width - fixedRightOffset;
+    const magY = groundY - (44 * scaleFactor) - 6 * scaleFactor;
+    spawnMagnet(magX, magY);
+  }
+}
+
+function spawnMagnet(xOverride = null, yOverride = null){
+  const size = 44 * scaleFactor;
+  let x, y;
+  if (typeof xOverride === 'number') x = xOverride; else x = canvas.width + 40;
+  if (typeof yOverride === 'number') y = yOverride; else y = groundY - size - (Math.random() * 120 * scaleFactor);
+  magnets.push({ x, y, size });
+}
+
+function doJump(){
+  if (!gameRunning) return;
+  if (player.grounded) {
+    player.dy = player.jumpPower;
+    player.grounded = false;
+    player.secondJumpUsed = false;
+    try { jumpSound.play(); } catch(e){}
+  } else if (player.doubleAvailable && !player.secondJumpUsed) {
+    player.dy = player.jumpPower;
+    player.secondJumpUsed = true;
+    player.doubleAvailable = false;
+    try { jumpSound.play(); } catch(e){}
+  }
+}
+document.addEventListener('keydown', e => { if (e.code === 'Space' || e.code === 'ArrowUp') doJump(); });
+canvas.addEventListener('touchstart', e => { e.preventDefault(); doJump(); }, {passive:false});
+window.addEventListener('mousedown', ()=> doJump());
+
+function updatePlayer(){
+  player.dy += player.gravity;
+  player.y += player.dy;
+  if (player.y + player.radius*2 >= groundY) {
+    player.y = groundY - player.radius*2;
+    player.dy = 0;
+    player.grounded = true;
+    player.secondJumpUsed = false;
+  }
+}
+function updateObstacles(){
+  for (let i = obstacles.length -1; i >= 0; i--) {
+    const obs = obstacles[i];
+    obs.x -= obstacleBaseSpeed * obstacleSpeedMultiplier * scaleFactor;
+    if (obs.x + obs.width < 0) {
+      obstacles.splice(i,1);
+      score++;
+    } else {
+      const px = player.x + player.radius;
+      const py = player.y + player.radius;
+      const closestX = Math.max(obs.x, Math.min(px, obs.x + obs.width));
+      const closestY = Math.max(obs.y, Math.min(py, obs.y + obs.height));
+      const dx = px - closestX;
+      const dy = py - closestY;
+      if (dx*dx + dy*dy < (player.radius*player.radius)) {
+        if (player.shieldActive) {
+          player.shieldActive = false;
+          storage.unlocked.shield = false;
+          saveStorage();
+          obstacles.splice(i,1);
+          try { crashSound.play(); } catch(e){}
+        } else {
+          endGame();
+          return;
+        }
+      }
+    }
+  }
+}
+function updateCoins(){
+  for (let i = coins.length -1; i >= 0; i--) {
+    const c = coins[i];
+
+    if (magnetActive) {
+      const px = player.x + player.radius;
+      const py = player.y + player.radius;
+      const cx = c.x + c.size/2;
+      const cy = c.y + c.size/2;
+      const dx = px - cx, dy = py - cy;
+      const dist = Math.sqrt(dx*dx + dy*dy);
+      const effectiveRadius = magnetRadius * scaleFactor;
+      if (dist < effectiveRadius) {
+        const attractFactor = 0.12;
+        c.x += dx * attractFactor;
+        c.y += dy * attractFactor;
+      }
+    }
+
+    c.x -= obstacleBaseSpeed * obstacleSpeedMultiplier * scaleFactor;
+
+    const cx = c.x + c.size/2;
+    const cy = c.y + c.size/2;
+    const px = player.x + player.radius;
+    const py = player.y + player.radius;
+    const dx = px - cx, dy = py - cy;
+    if (dx*dx + dy*dy < (player.radius + c.size/2)*(player.radius + c.size/2)) {
+      coins.splice(i,1);
+      storage.coins += 1;
+      saveStorage();
+    } else if (c.x + c.size < 0) {
+      coins.splice(i,1);
+    }
+  }
+}
+
+function updateMagnets(){
+  for (let i = magnets.length -1; i >= 0; i--) {
+    const m = magnets[i];
+    m.x -= obstacleBaseSpeed * obstacleSpeedMultiplier * scaleFactor;
+    const mx = m.x + m.size/2;
+    const my = m.y + m.size/2;
+    const px = player.x + player.radius;
+    const py = player.y + player.radius;
+    const dx = px - mx;
+    const dy = py - my;
+    if (dx*dx + dy*dy < (player.radius + m.size/2)*(player.radius + m.size/2)) {
+      magnets.splice(i,1);
+      magnetActive = true;
+      magnetTimer = magnetDurationFrames;
+    } else if (m.x + m.size < 0) {
+      magnets.splice(i,1);
+    }
+  }
+
+  if (magnetActive) {
+    magnetTimer--;
+    if (magnetTimer <= 0) {
+      magnetActive = false;
+      magnetTimer = 0;
+    }
+  }
+}
+
+function drawPlayer(){
+  ctx.fillStyle = player.color;
+  ctx.beginPath();
+  ctx.arc(player.x + player.radius, player.y + player.radius, player.radius, 0, Math.PI*2);
+  ctx.fill();
+  if (player.shieldActive) {
+    ctx.strokeStyle = 'rgba(0,150,255,0.85)';
+    ctx.lineWidth = 4 * scaleFactor;
+    ctx.beginPath();
+    ctx.arc(player.x + player.radius, player.y + player.radius, player.radius + 8*scaleFactor, 0, Math.PI*2);
+    ctx.stroke();
+  }
+}
+function drawObstacles(){
+  for (const o of obstacles){
+    ctx.fillStyle = o.color;
+    ctx.fillRect(o.x, o.y, o.width, o.height);
+  }
+}
+function drawCoins(){
+  for (const c of coins){
+    const cx = c.x + c.size/2;
+    const cy = c.y + c.size/2;
+    const g = ctx.createRadialGradient(cx - c.size*0.15, cy - c.size*0.2, c.size*0.08, cx, cy, c.size/2);
+    g.addColorStop(0, '#fff3b0');
+    g.addColorStop(0.5, '#ffd54a');
+    g.addColorStop(1, '#d4a017');
+    ctx.beginPath();
+    ctx.arc(cx, cy, c.size/2, 0, Math.PI*2);
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.lineWidth = Math.max(1, 2 * scaleFactor);
+    ctx.strokeStyle = '#b8860b';
+    ctx.stroke();
+    ctx.closePath();
+    ctx.fillStyle = 'black';
+    const fontSize = Math.max(12, Math.floor(c.size * 0.5));
+    ctx.font = `bold ${fontSize}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('₹', cx, cy);
+  }
+}
+function drawMagnets(){
+  for (const m of magnets){
+    const cx = m.x + m.size/2;
+    const cy = m.y + m.size/2;
+    ctx.fillStyle = 'rgba(171, 39, 135, 0.95)';
+    ctx.beginPath();
+    ctx.arc(cx, cy, m.size/2, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = 'white';
+    const emojiSize = Math.max(12, Math.floor(m.size * 0.6));
+    ctx.font = `bold ${emojiSize}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('🧲', cx, cy);
+  }
+}
+function drawGround(){
+  ctx.fillStyle = '#2d572c';
+  ctx.fillRect(0, groundY, canvas.width, Math.round(28*scaleFactor));
+}
+function drawDecor(){
+  for (let i = 0; i < canvas.width; i += 150*scaleFactor){
+    ctx.fillStyle = '#207520';
+    ctx.beginPath(); ctx.arc(i - 10*scaleFactor, groundY - 10*scaleFactor, 10*scaleFactor, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(i + 10*scaleFactor, groundY - 12*scaleFactor, 12*scaleFactor, 0, Math.PI*2); ctx.fill();
+  }
+}
+function drawScoreText(){
+  ctx.fillStyle = 'black';
+  ctx.font = `bold ${30*scaleFactor}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.fillText(`SCORE: ${score || 0}`, canvas.width/2, 46 * scaleFactor);
+  ctx.textAlign = 'start';
+
+  if (magnetActive) {
+    ctx.fillStyle = '#2c3e50';
+    ctx.font = `bold ${14*scaleFactor}px Arial`;
+    const seconds = Math.ceil(magnetTimer / 60);
+    ctx.fillText(`Magnet: ${seconds}s`, canvas.width - 140 * scaleFactor, 40 * scaleFactor);
+  }
+}
+
+function endGame(){
+  gameRunning = false;
+  try { crashSound.play(); } catch(e){}
+  tryAgainBtn.style.display = 'inline-block';
+  shopBtn.style.display = 'inline-block';
+  startBtn.style.display = 'none';
+  if (score > storage.highestScore) {
+    storage.highestScore = score;
+    saveStorage();
+  }
+  updateUI();
+}
+
+function gameLoop(){
+  if (!gameRunning) return;
+  if (frame % Math.max(60, Math.floor(90/scaleFactor)) === 0) spawnObstacle();
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  drawGround();
+  drawDecor();
+  drawPlayer();
+  drawObstacles();
+  drawCoins();
+  drawMagnets();
+  drawScoreText();
+  updatePlayer();
+  updateObstacles();
+  updateCoins();
+  updateMagnets();
+  frame++;
+  updateUI();
+  requestAnimationFrame(gameLoop);
+}
+
+function openShop(){
+  overlay.style.display = 'block';
+  shopMenu.style.display = 'block';
+  shopMenu.setAttribute('aria-hidden','false');
+  updateUI();
+}
+function closeShopFunc(){
+  overlay.style.display = 'none';
+  shopMenu.style.display = 'none';
+  shopMenu.setAttribute('aria-hidden','true');
+  updateUI();
+}
+function attemptBuy(key, cost){
+  if (storage.coins >= cost){
+    storage.coins -= cost;
+
+    if (key === 'color'){
+      storage.unlocked.color = true;
+      const randColor = getRandomColor();
+      storage.playerColor = randColor;
+      if (player) player.color = randColor;
+    }
+
+    if (key === 'speed'){
+      storage.unlocked.speed = true;
+      obstacleSpeedMultiplier = 0.75;
+    }
+
+    if (key === 'double'){
+      storage.unlocked.doubleUses = (storage.unlocked.doubleUses || 0) + 1;
+      if (player && gameRunning && !player.doubleAvailable) {
+        player.doubleAvailable = true;
+        storage.unlocked.doubleUses = Math.max(0, storage.unlocked.doubleUses - 1);
+      }
+    }
+
+    if (key === 'shield'){
+      storage.unlocked.shield = true;
+      if (player) player.shieldActive = true;
+    }
+
+    saveStorage();
+    updateUI();
+    alert('Purchased!');
+  } else {
+    alert('Not enough coins!');
+  }
+}
+buyColor.addEventListener('click', ()=> attemptBuy('color', 20));
+buySpeed.addEventListener('click', ()=> attemptBuy('speed', 40));
+buyDouble.addEventListener('click', ()=> attemptBuy('double', 80));
+buyShield.addEventListener('click', ()=> attemptBuy('shield', 120));
+shopBtn.addEventListener('click', openShop);
+closeShop.addEventListener('click', closeShopFunc);
+overlay.addEventListener('click', closeShopFunc);
+
+startBtn.addEventListener('click', ()=> initGame());
+tryAgainBtn.addEventListener('click', ()=> initGame());
+resetBtn.addEventListener('click', ()=>{
+  if (confirm('Are you sure you want to reset all progress?')) {
+    localStorage.clear();
+    location.reload();
+  }
+});
+</script>
+</body>
+</html>
